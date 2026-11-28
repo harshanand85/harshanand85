@@ -5,6 +5,7 @@ No order placement, modification, or cancellation is implemented here.
 import os
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -14,8 +15,6 @@ from app.indicators import add_indicators
 from app.signals import generate_signal
 from app.risk import position_size
 
-# Review this maintained list against the official NSE Nifty 50 constituent list
-# whenever NSE announces an index reconstitution.
 NIFTY50 = [
     "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
     "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
@@ -40,7 +39,8 @@ def fetch_frame(kite, token, interval, days, min_rows):
 
 
 def main():
-    load_dotenv()
+    # Force the latest local token to win over stale shell/Codespaces variables.
+    load_dotenv(Path(".env"), override=True)
     capital = float(os.getenv("CAPITAL_INR", "100000"))
     risk_pct = float(os.getenv("RISK_PER_TRADE_PCT", "0.5"))
     quote_refresh = max(5, int(os.getenv("QUOTE_REFRESH_SECONDS", "15")))
@@ -48,8 +48,18 @@ def main():
     swing_refresh = max(900, int(os.getenv("SWING_REFRESH_SECONDS", "21600")))
 
     kite = KiteReadOnlyClient()
-    print("Kite session configured. Starting Nifty 50 live advisory.")
-    print("READ-ONLY MODE: live order placement is not available in this program.")
+    try:
+        profile = kite.verify()
+    except Exception as exc:
+        raise SystemExit(
+            "Kite authentication check failed. Generate a fresh token with "
+            "'python -m app.data.kite_login' and confirm the API key, API secret "
+            "and access token all belong to the Nifty50 AI Advisory app. "
+            f"Broker response: {exc}"
+        ) from exc
+
+    print(f"Kite session authenticated for {profile.get('user_name', 'Kite user')}.")
+    print("READ-ONLY MODE: no live orders can be placed by this program.")
 
     instruments = kite.instruments("NSE")
     token_by_symbol = {
@@ -64,10 +74,8 @@ def main():
     if not selected:
         raise SystemExit("No configured Nifty 50 symbols matched the NSE instrument master.")
 
-    intraday_frames = {}
-    swing_frames = {}
-    last_intraday = 0.0
-    last_swing = 0.0
+    intraday_frames, swing_frames = {}, {}
+    last_intraday = last_swing = 0.0
 
     while True:
         now = time.monotonic()
@@ -96,7 +104,7 @@ def main():
             last_swing = now
 
         try:
-            quotes = kite.client.quote([f"NSE:{s}" for s in selected])
+            quotes = kite.quote([f"NSE:{s}" for s in selected])
         except Exception as exc:
             print("Live quote request failed:", exc)
             time.sleep(quote_refresh)
@@ -112,26 +120,19 @@ def main():
 
             ltp = float(quote.get("last_price") or intraday.iloc[-1]["close"])
             intraday_signal = generate_signal(symbol, intraday, "intraday")
-            swing_signal = (
-                generate_signal(symbol, swing, "swing") if swing is not None else None
-            )
+            swing_signal = generate_signal(symbol, swing, "swing") if swing is not None else None
             previous_close = float((quote.get("ohlc") or {}).get("close") or 0)
             change_pct = ((ltp - previous_close) / previous_close * 100) if previous_close else 0.0
+            stop = ltp * 0.985 if intraday_signal.action == "BUY" else None
+            qty = position_size(capital, ltp, stop, risk_pct) if stop else 0
 
-            # Reference stop/quantity are informational only. SELL means bearish/avoid
-            # or review an existing holding; it does not instruct short selling.
-            stop = ltp * 0.985 if intraday_signal.action == "BUY" else "-"
-            qty = (
-                position_size(capital, ltp, float(stop), risk_pct)
-                if intraday_signal.action == "BUY" else 0
-            )
             rows.append({
                 "Symbol": symbol,
                 "Live LTP": round(ltp, 2),
                 "Day %": round(change_pct, 2),
                 "Intraday": intraday_signal.action,
                 "Swing": swing_signal.action if swing_signal else "WAIT",
-                "Ref stop (BUY)": round(float(stop), 2) if stop != "-" else "-",
+                "Ref stop (BUY)": round(stop, 2) if stop else "-",
                 "Indicative qty": qty,
             })
 
@@ -144,9 +145,7 @@ def main():
         print("Intraday signals use 5-minute candles; swing signals use daily candles.")
         print("SELL = bearish/avoid or review an existing holding; no short orders are placed.")
         if rows:
-            board = pd.DataFrame(rows).sort_values(
-                ["Intraday", "Day %"], ascending=[True, False]
-            )
+            board = pd.DataFrame(rows).sort_values(["Intraday", "Day %"], ascending=[True, False])
             print(board.to_string(index=False))
         else:
             print("No complete quote/candle rows yet. Check session validity and market data access.")
