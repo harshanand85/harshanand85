@@ -80,7 +80,7 @@ def main():
                         intraday_frames[symbol] = frame
                 except Exception as exc:
                     print(f"{symbol} intraday candle error: {exc}")
-                time.sleep(0.12)
+                time.sleep(0.4)
             last_intraday = now
 
         if now - last_swing >= swing_refresh or not swing_frames:
