@@ -33,6 +33,7 @@ Without credentials, the app runs a demo using synthetic OHLCV data. With creden
 - `app/risk.py`: position sizing and risk checks
 - `app/paper.py`: paper-trade ledger
 - `app/main.py`: demo entry point
+- `app/live_advisory.py`: live read-only Nifty 50 quote board and intraday/swing signals
 
 
 ## Connect your Zerodha Kite account (locally)
