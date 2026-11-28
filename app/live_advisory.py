@@ -1,21 +1,21 @@
-"""Live Nifty 50 read-only market monitor for Zerodha Kite Connect.
+"""Read-only Nifty 50 live quote board with intraday and swing signals.
 
-Fetches 5-minute candles for the configured Nifty 50 constituents and refreshes
-live quotes. It never places, modifies, or cancels orders.
+No order placement, modification, or cancellation is implemented here.
 """
 import os
 import time
 from datetime import datetime, timedelta
-from dotenv import load_dotenv
+
 import pandas as pd
+from dotenv import load_dotenv
 
 from app.data.kite_client import KiteReadOnlyClient
 from app.indicators import add_indicators
 from app.signals import generate_signal
 from app.risk import position_size
 
-# Review this list against the official NSE Nifty 50 factsheet when constituents
-# change. It is deliberately explicit so the scan never silently includes all NSE stocks.
+# Review this maintained list against the official NSE Nifty 50 constituent list
+# whenever NSE announces an index reconstitution.
 NIFTY50 = [
     "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
     "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
@@ -23,33 +23,34 @@ NIFTY50 = [
     "GRASIM", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO",
     "HINDALCO", "HINDUNILVR", "ICICIBANK", "INDUSINDBK", "INFY",
     "ITC", "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LT",
-    "M&M", "MARUTI", "NESTLEIND", "NTPC", "ONGC",
-    "POWERGRID", "RELIANCE", "SBILIFE", "SBIN", "SHRIRAMFIN",
-    "SUNPHARMA", "TATACONSUM", "TATASTEEL", "TCS", "TECHM",
-    "TITAN", "TRENT", "ULTRACEMCO", "WIPRO", "BAJAJHLDNG",
+    "M&M", "MARUTI", "MAXHEALTH", "NESTLEIND", "NTPC",
+    "ONGC", "POWERGRID", "RELIANCE", "SBILIFE", "SBIN",
+    "SHRIRAMFIN", "SUNPHARMA", "TATACONSUM", "TATASTEEL", "TCS",
+    "TECHM", "TITAN", "TRENT", "ULTRACEMCO", "WIPRO",
 ]
 
-def load_candles(kite, token, days=5):
+
+def fetch_frame(kite, token, interval, days, min_rows):
     end = datetime.now()
     start = end - timedelta(days=days)
-    candles = kite.historical_data(token, start, end, "5minute")
-    if not candles:
+    candles = kite.historical_data(token, start, end, interval)
+    if not candles or len(candles) < min_rows:
         return None
-    frame = pd.DataFrame(candles)
-    if len(frame) < 55:
-        return None
-    return add_indicators(frame)
+    return add_indicators(pd.DataFrame(candles))
+
 
 def main():
     load_dotenv()
     capital = float(os.getenv("CAPITAL_INR", "100000"))
     risk_pct = float(os.getenv("RISK_PER_TRADE_PCT", "0.5"))
     quote_refresh = max(5, int(os.getenv("QUOTE_REFRESH_SECONDS", "15")))
-    candle_refresh = max(60, int(os.getenv("CANDLE_REFRESH_SECONDS", "300")))
+    intraday_refresh = max(60, int(os.getenv("CANDLE_REFRESH_SECONDS", "300")))
+    swing_refresh = max(900, int(os.getenv("SWING_REFRESH_SECONDS", "21600")))
 
     kite = KiteReadOnlyClient()
-    print("Authenticated Kite session. Starting Nifty 50 LIVE QUOTE / ADVISORY mode.")
-    print("READ-ONLY: no live orders will be placed.")
+    print("Kite session configured. Starting Nifty 50 live advisory.")
+    print("READ-ONLY MODE: live order placement is not available in this program.")
+
     instruments = kite.instruments("NSE")
     token_by_symbol = {
         item["tradingsymbol"]: item["instrument_token"]
@@ -59,26 +60,43 @@ def main():
     selected = [s for s in NIFTY50 if s in token_by_symbol]
     missing = sorted(set(NIFTY50) - set(selected))
     if missing:
-        print("Symbols not found in current NSE instrument master:", ", ".join(missing))
+        print("Not found in NSE instrument master:", ", ".join(missing))
+    if not selected:
+        raise SystemExit("No configured Nifty 50 symbols matched the NSE instrument master.")
 
-    frames = {}
-    last_candle_refresh = 0.0
+    intraday_frames = {}
+    swing_frames = {}
+    last_intraday = 0.0
+    last_swing = 0.0
+
     while True:
         now = time.monotonic()
-        if now - last_candle_refresh >= candle_refresh or not frames:
-            print("\nRefreshing 5-minute candles (one historical request per constituent)...")
+        if now - last_intraday >= intraday_refresh or not intraday_frames:
+            print("Refreshing 5-minute candles for intraday analysis...")
             for symbol in selected:
                 try:
-                    frame = load_candles(kite, token_by_symbol[symbol])
+                    frame = fetch_frame(kite, token_by_symbol[symbol], "5minute", 5, 55)
                     if frame is not None:
-                        frames[symbol] = frame
+                        intraday_frames[symbol] = frame
                 except Exception as exc:
-                    print(f"{symbol}: candle refresh failed: {exc}")
-            last_candle_refresh = now
+                    print(f"{symbol} intraday candle error: {exc}")
+                time.sleep(0.12)
+            last_intraday = now
 
-        keys = [f"NSE:{s}" for s in selected]
+        if now - last_swing >= swing_refresh or not swing_frames:
+            print("Refreshing daily candles for swing analysis...")
+            for symbol in selected:
+                try:
+                    frame = fetch_frame(kite, token_by_symbol[symbol], "day", 180, 55)
+                    if frame is not None:
+                        swing_frames[symbol] = frame
+                except Exception as exc:
+                    print(f"{symbol} swing candle error: {exc}")
+                time.sleep(0.12)
+            last_swing = now
+
         try:
-            quotes = kite.client.quote(keys) if keys else {}
+            quotes = kite.client.quote([f"NSE:{s}" for s in selected])
         except Exception as exc:
             print("Live quote request failed:", exc)
             time.sleep(quote_refresh)
@@ -87,39 +105,54 @@ def main():
         rows = []
         for symbol in selected:
             quote = quotes.get(f"NSE:{symbol}", {})
-            frame = frames.get(symbol)
-            if not quote or frame is None:
+            intraday = intraday_frames.get(symbol)
+            swing = swing_frames.get(symbol)
+            if not quote or intraday is None:
                 continue
-            ltp = float(quote.get("last_price") or frame.iloc[-1]["close"])
-            signal = generate_signal(symbol, frame, "intraday")
-            # Advisory entry uses the live LTP; stop is a transparent 1.5% reference,
-            # not an exchange order. Quantity is capped by both risk and available capital.
-            stop = ltp * (0.985 if signal.action == "BUY" else 1.015)
-            qty = position_size(capital, ltp, stop, risk_pct) if signal.action != "HOLD" else 0
+
+            ltp = float(quote.get("last_price") or intraday.iloc[-1]["close"])
+            intraday_signal = generate_signal(symbol, intraday, "intraday")
+            swing_signal = (
+                generate_signal(symbol, swing, "swing") if swing is not None else None
+            )
+            previous_close = float((quote.get("ohlc") or {}).get("close") or 0)
+            change_pct = ((ltp - previous_close) / previous_close * 100) if previous_close else 0.0
+
+            # Reference stop/quantity are informational only. SELL means bearish/avoid
+            # or review an existing holding; it does not instruct short selling.
+            stop = ltp * 0.985 if intraday_signal.action == "BUY" else "-"
+            qty = (
+                position_size(capital, ltp, float(stop), risk_pct)
+                if intraday_signal.action == "BUY" else 0
+            )
             rows.append({
                 "Symbol": symbol,
-                "LTP": round(ltp, 2),
-                "Change %": round(float(quote.get("net_change", 0.0)) / max(ltp - float(quote.get("net_change", 0.0)), 0.01) * 100, 2),
-                "Signal": signal.action,
-                "Ref stop": round(stop, 2) if signal.action != "HOLD" else "-",
-                "Risk-sized qty": qty,
-                "Time": datetime.now().strftime("%H:%M:%S"),
+                "Live LTP": round(ltp, 2),
+                "Day %": round(change_pct, 2),
+                "Intraday": intraday_signal.action,
+                "Swing": swing_signal.action if swing_signal else "WAIT",
+                "Ref stop (BUY)": round(float(stop), 2) if stop != "-" else "-",
+                "Indicative qty": qty,
             })
 
+        print("\033[2J\033[H", end="")
+        print("NIFTY 50 AI ADVISORY | LIVE QUOTES | SUGGESTIONS ONLY")
+        print(
+            f"Updated {datetime.now():%Y-%m-%d %H:%M:%S} | Capital ₹{capital:,.0f} "
+            f"| Risk/trade {risk_pct}% | Quote refresh {quote_refresh}s"
+        )
+        print("Intraday signals use 5-minute candles; swing signals use daily candles.")
+        print("SELL = bearish/avoid or review an existing holding; no short orders are placed.")
         if rows:
             board = pd.DataFrame(rows).sort_values(
-                ["Signal", "Change %"], ascending=[True, False]
+                ["Intraday", "Day %"], ascending=[True, False]
             )
-            print("\033[2J\033[H", end="")
-            print("NIFTY 50 AI ADVISORY | LIVE QUOTES | SUGGESTIONS ONLY")
-            print(f"Updated: {datetime.now():%Y-%m-%d %H:%M:%S} | Capital: ₹{capital:,.0f} | Risk/trade: {risk_pct}%")
-            print("Signals use the latest fetched 5-minute candles; LTP refreshes every "
-                  f"{quote_refresh}s; candles refresh every {candle_refresh}s.")
             print(board.to_string(index=False))
-            print("\nResearch signals only; not guaranteed. Verify prices/liquidity and use your own judgement.")
         else:
-            print("Waiting for sufficient 5-minute candle history and live quotes...")
+            print("No complete quote/candle rows yet. Check session validity and market data access.")
+        print("\nResearch indicators are not guaranteed predictions. Verify before acting.")
         time.sleep(quote_refresh)
+
 
 if __name__ == "__main__":
     main()
