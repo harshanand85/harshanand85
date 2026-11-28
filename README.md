@@ -33,3 +33,12 @@ Without credentials, the app runs a demo using synthetic OHLCV data. With creden
 - `app/risk.py`: position sizing and risk checks
 - `app/paper.py`: paper-trade ledger
 - `app/main.py`: demo entry point
+
+
+## Connect your Zerodha Kite account (locally)
+1. Install dependencies and create your local `.env` from `.env.example`.
+2. Add your Kite API key and API secret to `.env` on your own computer. Never paste them into chat or commit `.env`.
+3. Run `python -m app.data.kite_login` and complete the official Zerodha login in your browser. Paste the `request_token` into the local terminal when prompted. The script saves the daily access token to `.env`.
+4. Run `python -m app.data.kite_connection_test` to verify authenticated read-only connectivity.
+
+Kite access tokens are time-limited and normally need to be generated again for a new trading day. This repository cannot authenticate your brokerage account until you complete those local steps. No order-placement functionality is included.
